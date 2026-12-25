@@ -29,24 +29,53 @@ export class InMemoryRateLimiter implements RateLimiter {
 }
 
 /**
- * Redis-backed limiter placeholder. Implement with INCR + EXPIRE (or a Lua
- * script for atomicity) once REDIS_URL is provisioned; the interface above
- * keeps call sites unchanged.
+ * Redis-backed fixed-window limiter: INCR + EXPIRE per minute bucket.
+ * Fails OPEN on Redis errors (logs once) so a Redis outage can never take
+ * the gateway down; limits simply stop being enforced until Redis returns.
  */
 export class RedisRateLimiter implements RateLimiter {
+  private client: import("ioredis").Redis | null = null;
+  private warned = false;
+
   constructor(
     private readonly redisUrl: string,
     private readonly limitPerMinute: number,
   ) {}
 
-  async consume(_key: string): Promise<boolean> {
-    // TODO(phase-1): connect a Redis client and run:
-    //   count = INCR ratelimit:{key}:{minuteBucket}
-    //   if count == 1: EXPIRE ratelimit:{key}:{minuteBucket} 60
-    //   allow = count <= limitPerMinute
-    throw new Error(
-      `RedisRateLimiter not implemented yet (limit ${this.limitPerMinute}/min, ${this.redisUrl ? "REDIS_URL set" : "REDIS_URL missing"})`,
-    );
+  private async redis(): Promise<import("ioredis").Redis> {
+    if (!this.client) {
+      const { Redis } = await import("ioredis");
+      this.client = new Redis(this.redisUrl, {
+        maxRetriesPerRequest: 1,
+        connectTimeout: 3000,
+        enableOfflineQueue: false,
+        lazyConnect: true,
+      });
+      this.client.on("error", () => {
+        if (!this.warned) {
+          this.warned = true;
+          console.warn("rate limiter: Redis unavailable, failing open");
+        }
+      });
+    }
+    return this.client;
+  }
+
+  async consume(key: string): Promise<boolean> {
+    try {
+      const redis = await this.redis();
+      const bucket = Math.floor(Date.now() / 60_000);
+      const redisKey = `ratelimit:${key}:${bucket}`;
+      const count = await redis.incr(redisKey);
+      if (count === 1) await redis.expire(redisKey, 60);
+      return count <= this.limitPerMinute;
+    } catch {
+      if (!this.warned) {
+        this.warned = true;
+        console.warn("rate limiter: Redis error, failing open");
+      }
+      return true;
+    }
   }
 }
 

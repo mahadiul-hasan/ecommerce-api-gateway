@@ -51,6 +51,7 @@ const yoga = createYoga({
 });
 
 const server = createServer(async (req, res) => {
+  try {
   if (req.url === "/healthz" || req.url === "/health") {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ status: "ok", service: "api-gateway", services: clients.modes }));
@@ -73,6 +74,13 @@ const server = createServer(async (req, res) => {
   }
 
   return yoga(req, res);
+  } catch (err) {
+    console.error("gateway request error:", err);
+    if (!res.headersSent) {
+      res.writeHead(500, { "content-type": "application/json" });
+    }
+    res.end(JSON.stringify({ errors: [{ message: "Internal server error" }] }));
+  }
 });
 
 server.listen(config.port, () => {
