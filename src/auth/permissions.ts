@@ -13,24 +13,46 @@ export type Permission =
   | "profile:read" | "profile:update" | "address:read" | "address:write"
   | "wishlist:read" | "wishlist:write" | "store:approve" | "store:suspend"
   | "commission:update" | "user:moderate"
+  // Phase 2 platform (cart / checkout / orders / payment / shipping)
+  | "cart:read" | "cart:write" | "order:create" | "order:cancel"
+  | "payment:read" | "payment:initiate" | "payment:confirm_collection"
+  | "payment:manage_methods" // super-admin; method management is NOT
+                             // exposed in GraphQL (see README)
+  | "shipping:read" | "delivery:update_status" | "shipping:assign"
+  | "shipping:manage_zones" | "delivery:read_own"
   // store-scoped
   | "store:read" | "store:update" | "store:member:invite"
   | "product:create" | "product:update" | "product:delete"
-  | "order:read" | "payout:read";
+  | "order:read" | "order:update_status" | "payout:read";
 
 const PLATFORM_ROLE_PERMISSIONS: Record<PlatformRole, readonly Permission[]> = {
   customer: [
     "profile:read", "profile:update", "address:read", "address:write",
     "wishlist:read", "wishlist:write",
+    "cart:read", "cart:write", "order:create", "order:read", "order:cancel",
+    "payment:read", "payment:initiate", "shipping:read",
   ],
-  delivery_person: ["profile:read", "profile:update"],
-  support_agent: ["profile:read", "user:moderate"],
-  finance: ["profile:read"],
-  platform_admin: ["profile:read", "user:moderate", "store:approve", "store:suspend"],
+  delivery_person: [
+    "profile:read", "profile:update",
+    "delivery:read_own", "shipping:read", "delivery:update_status",
+    "payment:confirm_collection",
+  ],
+  support_agent: ["profile:read", "user:moderate", "order:read", "shipping:read"],
+  finance: ["profile:read", "payment:read", "payment:confirm_collection"],
+  platform_admin: [
+    "profile:read", "user:moderate", "store:approve", "store:suspend",
+    "order:read", "payment:read", "shipping:read", "shipping:assign",
+    "shipping:manage_zones", "delivery:update_status",
+  ],
   super_admin: [
     "profile:read", "profile:update", "address:read", "address:write",
     "wishlist:read", "wishlist:write", "store:approve", "store:suspend",
     "commission:update", "user:moderate",
+    "cart:read", "cart:write", "order:create", "order:read", "order:cancel",
+    "payment:read", "payment:initiate", "payment:confirm_collection",
+    "payment:manage_methods",
+    "shipping:read", "delivery:update_status", "shipping:assign",
+    "shipping:manage_zones", "delivery:read_own",
   ],
 };
 
@@ -38,14 +60,24 @@ const STORE_ROLE_PERMISSIONS: Record<StoreRole, readonly Permission[]> = {
   owner: [
     "store:read", "store:update", "store:member:invite",
     "product:create", "product:update", "product:delete",
-    "order:read", "payout:read",
+    "order:read", "order:update_status", "payout:read",
+    "shipping:read", "shipping:assign", "shipping:manage_zones",
+    "delivery:update_status",
   ],
   manager: [
     "store:read", "store:update",
-    "product:create", "product:update", "product:delete", "order:read",
+    "product:create", "product:update", "product:delete",
+    "order:read", "order:update_status",
+    "shipping:read", "shipping:assign", "shipping:manage_zones",
+    "delivery:update_status",
   ],
-  staff: ["store:read", "product:create", "product:update", "order:read"],
-  delivery: [],
+  staff: [
+    "store:read", "product:create", "product:update",
+    "order:read", "order:update_status", "shipping:read", "shipping:assign",
+  ],
+  // Store delivery staff: own-assigned shipments only (resolver + service
+  // enforce own-only; this bundle alone grants no store-wide access).
+  delivery: ["shipping:read", "delivery:update_status"],
 };
 
 /**
@@ -75,7 +107,52 @@ export const FIELD_PERMISSIONS: Record<
   "Mutation.createProduct": { permission: "product:create", scope: "store" },
   "Mutation.updateProduct": { permission: "product:update", scope: "store" },
   "Mutation.deleteProduct": { permission: "product:delete", scope: "store" },
+  // --- Phase 2: cart (own-data) ---
+  "Query.myCart": { permission: "cart:read", scope: "self" },
+  "Mutation.addToCart": { permission: "cart:write", scope: "self" },
+  "Mutation.updateCartItem": { permission: "cart:write", scope: "self" },
+  "Mutation.removeCartItem": { permission: "cart:write", scope: "self" },
+  "Mutation.mergeGuestCart": { permission: "cart:write", scope: "self" },
+  // --- Phase 2: checkout + orders (customer own-data; seller store-scoped).
+  // Query.order / Mutation.cancelOrder also allow the order's store members;
+  // the resolver checks that path after loading the order. ---
+  "Mutation.checkout": { permission: "order:create", scope: "self" },
+  "Query.myOrders": { permission: "order:read", scope: "self" },
+  "Query.order": { permission: "order:read", scope: "self" },
+  "Query.storeOrders": { permission: "order:read", scope: "store" },
+  "Mutation.updateOrderStatus": { permission: "order:update_status", scope: "store" },
+  "Mutation.cancelOrder": { permission: "order:cancel", scope: "self" },
+  // --- Phase 2: payment (method management stays out of GraphQL) ---
+  "Query.paymentMethods": { permission: "payment:read", scope: "platform" },
+  "Mutation.initiatePayment": { permission: "payment:initiate", scope: "self" },
+  "Mutation.confirmCodCollection": { permission: "payment:confirm_collection", scope: "platform" },
+  // --- Phase 2: shipments (customer own; delivery own-assigned only).
+  // Query.shipment / Mutation.updateShipmentStatus also allow the assigned
+  // delivery person and the shipment's store members; resolver-checked. ---
+  "Query.myShipments": { permission: "shipping:read", scope: "self" },
+  "Query.shipment": { permission: "shipping:read", scope: "self" },
+  "Query.myDeliveries": { permission: "delivery:read_own", scope: "self" },
+  "Mutation.updateShipmentStatus": { permission: "delivery:update_status", scope: "platform" },
+  "Shipment.customerPhone": { permission: "shipping:read", scope: "self" },
 };
+
+/**
+ * Query/Mutation fields that are intentionally public (no permission
+ * entry). Every other Query/Mutation field MUST have a FIELD_PERMISSIONS
+ * entry - enforced by src/auth/permissions.test.ts.
+ */
+export const PUBLIC_FIELDS: ReadonlySet<string> = new Set([
+  "Query.store",
+  "Query.stores",
+  "Query.product",
+  "Query.products",
+  "Query.searchProducts",
+  "Query.categories",
+  "Query.brands",
+  "Mutation.register",
+  "Mutation.login",
+  "Mutation.refreshToken",
+]);
 
 export function forbidden(message = "Forbidden"): GraphQLError {
   return new GraphQLError(message, { extensions: { code: "FORBIDDEN" } });
