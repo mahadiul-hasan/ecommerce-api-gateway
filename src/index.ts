@@ -1,0 +1,81 @@
+import { createServer } from "node:http";
+import type { ValidationRule } from "graphql";
+import { createSchema, createYoga } from "graphql-yoga";
+import { verifyRequestAuth } from "./auth/jwt.js";
+import { createClients } from "./clients/grpc-clients.js";
+import { loadConfig } from "./config.js";
+import { createLoaders } from "./loaders/index.js";
+import { createRateLimiter } from "./rate-limit.js";
+import { resolvers, type GatewayContext } from "./schema/resolvers.js";
+import { typeDefs } from "./schema/typeDefs.js";
+import { createLimitRules } from "./validation/limits.js";
+
+// API Gateway: the single public entry point (GraphQL over HTTPS).
+// Pipeline per request: rate limit -> JWT verify -> GraphQL validation
+// (depth/complexity/pagination) -> field-permission checks in resolvers ->
+// gRPC fan-out to services (DataLoader-batched).
+
+const config = loadConfig();
+const clients = createClients(config.grpcMode);
+const rateLimiter = createRateLimiter(config.redisUrl, config.rateLimitPerMinute);
+
+const yoga = createYoga({
+  schema: createSchema<GatewayContext>({ typeDefs, resolvers }),
+  graphqlEndpoint: "/graphql",
+  // Depth / complexity / pagination validation rules.
+  plugins: [
+    {
+      onValidate({ addValidationRule }: { addValidationRule: (rule: ValidationRule) => void }) {
+        for (const rule of createLimitRules({
+          maxDepth: config.maxDepth,
+          maxComplexity: config.maxComplexity,
+          maxPageSize: config.maxPageSize,
+        })) {
+          addValidationRule(rule);
+        }
+      },
+    },
+  ],
+  context: ({ request }) => ({
+    auth: verifyRequestAuth(
+      request.headers.get("authorization"),
+      config.jwtSecret,
+      config.jwtIssuer,
+      config.jwtAudience,
+    ),
+    clients,
+    loaders: createLoaders(clients), // fresh per request, never shared
+    maxPageSize: config.maxPageSize,
+  }),
+});
+
+const server = createServer(async (req, res) => {
+  if (req.url === "/healthz" || req.url === "/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", service: "api-gateway" }));
+    return;
+  }
+
+  // Rate limit before any expensive work. Key: signed-in user when a
+  // (verified) token is present, else client IP.
+  const auth = verifyRequestAuth(
+    req.headers.authorization ?? null,
+    config.jwtSecret,
+    config.jwtIssuer,
+    config.jwtAudience,
+  );
+  const key = auth.userId ?? req.socket.remoteAddress ?? "unknown";
+  if (!(await rateLimiter.consume(key))) {
+    res.writeHead(429, { "content-type": "application/json" });
+    res.end(JSON.stringify({ errors: [{ message: "Too many requests" }] }));
+    return;
+  }
+
+  return yoga(req, res);
+});
+
+server.listen(config.port, () => {
+  console.log(
+    `api-gateway listening on :${config.port} (GraphQL: /graphql, health: /healthz, grpcMode: ${config.grpcMode})`,
+  );
+});
