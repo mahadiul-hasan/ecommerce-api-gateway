@@ -1,9 +1,51 @@
 // gRPC client boundary. Interfaces mirror the master-repo .proto contracts
-// (auth.proto, user.proto, store.proto, product.proto; Phase 2 adds
-// cart/order/payment/shipping contracts, written in the master repo). Until generated
-// clients land, GRPC_MODE=stub serves in-memory placeholder data so the
-// gateway and web app can be developed end to end. Swapping in real gRPC
-// clients must not change these interfaces or any resolver.
+// (vendored in ../../contracts/, master is the source of truth).
+//
+// Wiring rule: a service is called over real gRPC ONLY when its
+// <SERVICE>_SERVICE_ADDR env var is explicitly set (see src/config.ts and
+// src/clients/index.ts). When unset, that service keeps the in-memory stub
+// below, so the gateway boots standalone and services can be wired one by
+// one. Resolvers only ever see these interfaces, bound per request with the
+// verified JWT identity (ServiceClients.forRequest) so real clients can
+// forward x-user-id / x-permissions / x-store-ids / x-roles metadata.
+import { GraphQLError } from "graphql";
+import type { AuthContext, StoreRole } from "../auth/jwt.js";
+
+export type ServiceName =
+  | "auth" | "user" | "store" | "product" | "notification"
+  | "cart" | "inventory" | "order" | "payment" | "shipping";
+
+/** Env var that enables the real gRPC client for each service. */
+export const SERVICE_ENV_VARS: Record<ServiceName, string> = {
+  auth: "AUTH_SERVICE_ADDR",
+  user: "USER_SERVICE_ADDR",
+  store: "STORE_SERVICE_ADDR",
+  product: "PRODUCT_SERVICE_ADDR",
+  notification: "NOTIFICATION_SERVICE_ADDR",
+  cart: "CART_SERVICE_ADDR",
+  inventory: "INVENTORY_SERVICE_ADDR",
+  order: "ORDER_SERVICE_ADDR",
+  payment: "PAYMENT_SERVICE_ADDR",
+  shipping: "SHIPPING_SERVICE_ADDR",
+};
+
+/** Explicit peer addresses (host:port); undefined = stub mode for that service. */
+export type PeerAddresses = Partial<Record<ServiceName, string>>;
+
+/** Per-request identity forwarded to peers as gRPC metadata. */
+export interface CallContext {
+  auth: AuthContext;
+  ip?: string;
+  userAgent?: string;
+}
+
+export interface StoreAccessResult {
+  allowed: boolean;
+  /** Membership role reported by store-service, when the user is a member. */
+  role: StoreRole | null;
+  /** Store-scoped permissions reported by store-service. */
+  permissions: string[];
+}
 
 export interface UserDTO {
   id: string;
@@ -47,6 +89,17 @@ export interface ProductDTO {
   priceMinor: number;
   compareAtPriceMinor: number | null;
   currency: string;
+  /** product.proto carries brand as free text, not an ID. */
+  brandName?: string | null;
+  variants?: VariantDTO[];
+}
+export interface VariantDTO {
+  id: string;
+  sku: string;
+  /** JSON object serialized, e.g. {"size":"L"} (GraphQL ProductVariant.attributes). */
+  attributes: string;
+  priceMinor: number | null;
+  isActive: boolean;
 }
 export interface CategoryDTO { id: string; parentId: string | null; slug: string; name: string }
 export interface BrandDTO { id: string; slug: string; name: string }
@@ -54,7 +107,8 @@ export interface BrandDTO { id: string; slug: string; name: string }
 export interface AuthClient {
   login(email: string, password: string): Promise<{ accessToken: string; refreshToken: string; user: UserDTO }>;
   register(email: string, password: string, displayName: string): Promise<{ accessToken: string; refreshToken: string; user: UserDTO }>;
-  refresh(refreshToken: string): Promise<{ accessToken: string; refreshToken: string }>;
+  refresh(refreshToken: string): Promise<{ accessToken: string; refreshToken: string; user: UserDTO }>;
+  logout(refreshToken: string): Promise<boolean>;
 }
 export interface UserClient {
   getUser(userId: string): Promise<UserDTO | null>;
@@ -66,6 +120,11 @@ export interface UserClient {
   addToWishlist(userId: string, productId: string): Promise<void>;
   removeFromWishlist(userId: string, productId: string): Promise<void>;
 }
+export interface StoreMemberDTO {
+  userId: string;
+  role: string;
+  permissions: string[];
+}
 export interface StoreClient {
   getStore(storeId: string): Promise<StoreDTO | null>;
   getStores(storeIds: readonly string[]): Promise<Array<StoreDTO | null>>;
@@ -74,6 +133,7 @@ export interface StoreClient {
   createStore(ownerUserId: string, input: { slug: string; name: string; description?: string }): Promise<StoreDTO>;
   inviteMember(storeId: string, userId: string, role: string, invitedBy: string): Promise<void>;
   setCommissionRate(storeId: string, bps: number): Promise<StoreDTO>;
+  listMembers(storeId: string): Promise<StoreMemberDTO[]>;
 }
 export interface ProductClient {
   getProduct(productId: string): Promise<ProductDTO | null>;
@@ -184,7 +244,23 @@ export interface CartClient {
   mergeGuestCart(userId: string, items: CartItemInputDTO[]): Promise<CartDTO>;
   clearCart(userId: string): Promise<void>;
 }
+export interface CheckoutResultDTO {
+  checkoutId: string;
+  /** One order per store in a multi-store checkout. */
+  orders: OrderDTO[];
+}
 export interface OrderClient {
+  /** Full multi-store checkout result (order-service Checkout). */
+  checkoutOrders(
+    userId: string,
+    input: {
+      addressId: string;
+      paymentMethodCode: string;
+      idempotencyKey: string;
+      items?: CartItemInputDTO[] | null;
+    },
+  ): Promise<CheckoutResultDTO>;
+  /** Convenience: first order of checkoutOrders (single-store carts). */
   checkout(
     userId: string,
     input: {
@@ -198,8 +274,8 @@ export interface OrderClient {
   getOrders(orderIds: readonly string[]): Promise<Array<OrderDTO | null>>;
   listMyOrders(userId: string, limit: number, offset: number): Promise<OrderDTO[]>;
   listStoreOrders(storeId: string, limit: number, offset: number): Promise<OrderDTO[]>;
-  updateOrderStatus(orderId: string, status: string): Promise<OrderDTO>;
-  cancelOrder(orderId: string): Promise<OrderDTO>;
+  updateOrderStatus(orderId: string, status: string, storeId?: string): Promise<OrderDTO>;
+  cancelOrder(orderId: string, storeId?: string): Promise<OrderDTO>;
 }
 export interface PaymentClient {
   listMethods(): Promise<PaymentMethodDTO[]>;
@@ -209,7 +285,7 @@ export interface PaymentClient {
     methodCode: string,
     idempotencyKey: string,
   ): Promise<PaymentDTO>;
-  confirmCodCollection(shipmentId: string, actorId: string): Promise<PaymentDTO>;
+  confirmCodCollection(shipmentId: string, actorId: string, orderId?: string): Promise<PaymentDTO>;
 }
 export interface ShippingClient {
   getShipment(shipmentId: string): Promise<ShipmentDTO | null>;
@@ -217,6 +293,38 @@ export interface ShippingClient {
   listMyShipments(userId: string, limit: number, offset: number): Promise<ShipmentDTO[]>;
   listMyDeliveries(userId: string, limit: number, offset: number): Promise<ShipmentDTO[]>;
   updateShipmentStatus(shipmentId: string, status: string): Promise<ShipmentDTO>;
+}
+
+// Notification/inventory have no GraphQL surface yet; the clients exist so
+// their peers can be wired and health/mode reporting covers every service.
+export interface NotificationDTO {
+  id: string;
+  userId: string;
+  channel: string;
+  priority: string;
+  status: string;
+  templateKey: string;
+  title: string;
+  body: string;
+  createdAt: string;
+}
+export interface NotificationClient {
+  listNotifications(userId: string, limit: number, offset: number): Promise<NotificationDTO[]>;
+  unreadCount(userId: string): Promise<number>;
+  markAsRead(userId: string, notificationId: string): Promise<void>;
+}
+export interface StockDTO {
+  storeId: string;
+  productId: string;
+  variantId: string | null;
+  sku: string;
+  quantityOnHand: number;
+  quantityReserved: number;
+  quantityAvailable: number;
+}
+export interface InventoryClient {
+  getStock(storeId: string, productId: string, variantId?: string | null): Promise<StockDTO | null>;
+  listStock(storeId: string, limit: number, offset: number): Promise<StockDTO[]>;
 }
 
 export interface ServiceClients {
@@ -228,12 +336,38 @@ export interface ServiceClients {
   orders: OrderClient;
   payments: PaymentClient;
   shipping: ShippingClient;
+  notification: NotificationClient;
+  inventory: InventoryClient;
+  /** Per-service wiring mode, for boot logs and /healthz. */
+  modes: Record<ServiceName, "grpc" | "stub">;
+  /**
+   * Bind clients to one request's verified identity. Real gRPC clients
+   * forward it as metadata; stub clients ignore it. Create per request.
+   */
+  forRequest(auth: AuthContext, request?: { ip?: string; userAgent?: string }): ServiceClients;
+  /**
+   * store-service CheckStoreAccess, or null when STORE_SERVICE_ADDR is
+   * unset (callers then fall back to JWT membership claims).
+   */
+  checkStoreAccess: ((storeId: string, permission: string) => Promise<StoreAccessResult>) | null;
+  /** Close all gRPC channels (tests / graceful shutdown). */
+  close(): void;
 }
 
+/** The per-service clients without request binding (stub or raw gRPC). */
+export type BaseClients = Pick<
+  ServiceClients,
+  | "auth" | "users" | "stores" | "products" | "cart" | "orders"
+  | "payments" | "shipping" | "notification" | "inventory"
+>;
+
 // ---------------------------------------------------------------------------
-// Stub implementations (GRPC_MODE=stub). Placeholder data ONLY, clearly not
-// production behavior: auth stub rejects credentials, writes echo back.
+// Stub implementations, used per service while its *_SERVICE_ADDR env var is
+// unset. Placeholder data ONLY, clearly not production behavior.
 // ---------------------------------------------------------------------------
+function stubError(code: string, message: string): GraphQLError {
+  return new GraphQLError(message, { extensions: { code } });
+}
 const stubStore: StoreDTO = {
   id: "00000000-0000-4000-8000-000000000001", slug: "demo-store", name: "Demo Store",
   description: "Placeholder store served by the gateway stub.", logoUrl: null,
@@ -245,11 +379,19 @@ const stubProduct: ProductDTO = {
   slug: "demo-product", title: "Demo Product",
   description: "Placeholder product served by the gateway stub.",
   status: "active", priceMinor: 129900, compareAtPriceMinor: 159900, currency: "BDT",
+  brandName: null,
+  variants: [{
+    id: "00000000-0000-4000-8000-000000000111", sku: "DEMO-1",
+    attributes: "{}", priceMinor: 129900, isActive: true,
+  }],
 };
 
-export function createStubClients(): ServiceClients {
-  const notWired = (what: string) => () => {
-    throw new Error(`${what} is not wired yet: set GRPC_MODE=grpc with real services`);
+export function createStubClients(): BaseClients {
+  const notWired = (what: string, envVar: string) => () => {
+    throw stubError(
+      "UNAVAILABLE",
+      `${what} is unavailable in stub mode: set ${envVar} to wire the real service`,
+    );
   };
 
   // --- Phase 2 stub state (in-memory, per gateway process) -----------------
@@ -264,7 +406,7 @@ export function createStubClients(): ServiceClients {
   const paymentKeys = new Map<string, PaymentDTO>();
   const priceOf = (productId: string): ProductDTO => {
     if (productId !== stubProduct.id) {
-      throw new Error(`Product not found in stub catalog: ${productId}`);
+      throw stubError("NOT_FOUND", `Product not found in stub catalog: ${productId}`);
     }
     return stubProduct;
   };
@@ -286,7 +428,7 @@ export function createStubClients(): ServiceClients {
   };
   const addToCart = (userId: string, item: CartItemInputDTO): CartDTO => {
     if (!Number.isInteger(item.quantity) || item.quantity < 1) {
-      throw new Error("quantity must be a positive integer");
+      throw stubError("BAD_USER_INPUT", "quantity must be a positive integer");
     }
     const product = priceOf(item.productId);
     const cart = cartFor(userId);
@@ -356,18 +498,74 @@ export function createStubClients(): ServiceClients {
     delivered: [],
     returned: [],
   };
+  const stubCheckout = async (
+    userId: string,
+    input: {
+      addressId: string;
+      paymentMethodCode: string;
+      idempotencyKey: string;
+      items?: CartItemInputDTO[] | null;
+    },
+  ): Promise<OrderDTO> => {
+    const key = `${userId}:${input.idempotencyKey}`;
+    const existing = checkoutKeys.get(key);
+    if (existing) return existing; // idempotent replay, no duplicate order
+    const requested: CartItemInputDTO[] =
+      input.items && input.items.length > 0
+        ? input.items
+        : cartFor(userId).items.map((i) => ({
+            productId: i.productId, variantId: i.variantId, quantity: i.quantity,
+          }));
+    if (requested.length === 0) throw stubError("BAD_USER_INPUT", "Cannot checkout an empty cart");
+    const items: OrderItemDTO[] = requested.map((i) => {
+      const product = priceOf(i.productId); // server-side price re-read
+      if (!Number.isInteger(i.quantity) || i.quantity < 1) {
+        throw stubError("BAD_USER_INPUT", "quantity must be a positive integer");
+      }
+      return {
+        id: nextId("b"), productId: i.productId,
+        variantId: i.variantId ?? null, title: product.title,
+        quantity: i.quantity, unitPriceMinor: product.priceMinor,
+        lineTotalMinor: product.priceMinor * i.quantity,
+      };
+    });
+    const subtotalMinor = items.reduce((sum, i) => sum + i.lineTotalMinor, 0);
+    // Stub delivery quote: 60.00 BDT, free at/above 1000.00 BDT
+    // (mirrors shipping-service platform defaults).
+    const shippingChargeMinor = subtotalMinor >= 100000 ? 0 : 6000;
+    const order: OrderDTO = {
+      id: nextId("d"), customerId: userId, storeId: stubStore.id,
+      addressId: input.addressId, status: "pending", items,
+      subtotalMinor, shippingChargeMinor,
+      totalMinor: subtotalMinor + shippingChargeMinor,
+      currency: "BDT", paymentMethodCode: input.paymentMethodCode,
+      paymentStatus:
+        input.paymentMethodCode === "cod" ? "pending_collection" : "pending",
+      createdAt: new Date().toISOString(),
+    };
+    orders.unshift(order);
+    checkoutKeys.set(key, order);
+    if (!input.items || input.items.length === 0) {
+      const cart = cartFor(userId);
+      cart.items = [];
+      recomputeCart(cart);
+    }
+    return order;
+      
+  };
   return {
     auth: {
-      login: notWired("auth.login"),
-      register: notWired("auth.register"),
-      refresh: notWired("auth.refresh"),
+      login: notWired("auth.login", SERVICE_ENV_VARS.auth),
+      register: notWired("auth.register", SERVICE_ENV_VARS.auth),
+      refresh: notWired("auth.refresh", SERVICE_ENV_VARS.auth),
+      logout: notWired("auth.logout", SERVICE_ENV_VARS.auth),
     },
     users: {
       getUser: async () => null,
       getUsers: async (ids) => ids.map(() => null),
-      updateProfile: notWired("users.updateProfile"),
+      updateProfile: notWired("users.updateProfile", SERVICE_ENV_VARS.user),
       listAddresses: async () => [],
-      addAddress: notWired("users.addAddress"),
+      addAddress: notWired("users.addAddress", SERVICE_ENV_VARS.user),
       listWishlistProductIds: async () => [],
       addToWishlist: async () => undefined,
       removeFromWishlist: async () => undefined,
@@ -377,9 +575,10 @@ export function createStubClients(): ServiceClients {
       getStores: async (ids) => ids.map((id) => (id === stubStore.id ? stubStore : null)),
       listStores: async () => [stubStore],
       listStoresForUser: async () => [],
-      createStore: notWired("stores.createStore"),
-      inviteMember: notWired("stores.inviteMember"),
-      setCommissionRate: notWired("stores.setCommissionRate"),
+      createStore: notWired("stores.createStore", SERVICE_ENV_VARS.store),
+      inviteMember: notWired("stores.inviteMember", SERVICE_ENV_VARS.store),
+      setCommissionRate: notWired("stores.setCommissionRate", SERVICE_ENV_VARS.store),
+      listMembers: async () => [],
     },
     products: {
       getProduct: async (id) => (id === stubProduct.id ? stubProduct : null),
@@ -390,9 +589,9 @@ export function createStubClients(): ServiceClients {
         { id: stubProduct.categoryId, parentId: null, slug: "electronics", name: "Electronics" },
       ],
       listBrands: async () => [],
-      createProduct: notWired("products.createProduct"),
-      updateProduct: notWired("products.updateProduct"),
-      deleteProduct: notWired("products.deleteProduct"),
+      createProduct: notWired("products.createProduct", SERVICE_ENV_VARS.product),
+      updateProduct: notWired("products.updateProduct", SERVICE_ENV_VARS.product),
+      deleteProduct: notWired("products.deleteProduct", SERVICE_ENV_VARS.product),
     },
     cart: {
       getCart: async (userId) => recomputeCart(cartFor(userId)),
@@ -400,7 +599,7 @@ export function createStubClients(): ServiceClients {
       updateItem: async (userId, itemId, quantity) => {
         const cart = cartFor(userId);
         const item = cart.items.find((i) => i.id === itemId);
-        if (!item) throw new Error("Cart item not found");
+        if (!item) throw stubError("NOT_FOUND", "Cart item not found");
         if (quantity <= 0) {
           cart.items = cart.items.filter((i) => i.id !== itemId);
         } else {
@@ -425,52 +624,11 @@ export function createStubClients(): ServiceClients {
       },
     },
     orders: {
-      checkout: async (userId, input) => {
-        const key = `${userId}:${input.idempotencyKey}`;
-        const existing = checkoutKeys.get(key);
-        if (existing) return existing; // idempotent replay, no duplicate order
-        const requested: CartItemInputDTO[] =
-          input.items && input.items.length > 0
-            ? input.items
-            : cartFor(userId).items.map((i) => ({
-                productId: i.productId, variantId: i.variantId, quantity: i.quantity,
-              }));
-        if (requested.length === 0) throw new Error("Cannot checkout an empty cart");
-        const items: OrderItemDTO[] = requested.map((i) => {
-          const product = priceOf(i.productId); // server-side price re-read
-          if (!Number.isInteger(i.quantity) || i.quantity < 1) {
-            throw new Error("quantity must be a positive integer");
-          }
-          return {
-            id: nextId("b"), productId: i.productId,
-            variantId: i.variantId ?? null, title: product.title,
-            quantity: i.quantity, unitPriceMinor: product.priceMinor,
-            lineTotalMinor: product.priceMinor * i.quantity,
-          };
-        });
-        const subtotalMinor = items.reduce((sum, i) => sum + i.lineTotalMinor, 0);
-        // Stub delivery quote: 60.00 BDT, free at/above 1000.00 BDT
-        // (mirrors shipping-service platform defaults).
-        const shippingChargeMinor = subtotalMinor >= 100000 ? 0 : 6000;
-        const order: OrderDTO = {
-          id: nextId("d"), customerId: userId, storeId: stubStore.id,
-          addressId: input.addressId, status: "pending", items,
-          subtotalMinor, shippingChargeMinor,
-          totalMinor: subtotalMinor + shippingChargeMinor,
-          currency: "BDT", paymentMethodCode: input.paymentMethodCode,
-          paymentStatus:
-            input.paymentMethodCode === "cod" ? "pending_collection" : "pending",
-          createdAt: new Date().toISOString(),
-        };
-        orders.unshift(order);
-        checkoutKeys.set(key, order);
-        if (!input.items || input.items.length === 0) {
-          const cart = cartFor(userId);
-          cart.items = [];
-          recomputeCart(cart);
-        }
-        return order;
+      checkoutOrders: async (userId, input) => {
+        const order = await stubCheckout(userId, input);
+        return { checkoutId: order.id, orders: [order] };
       },
+      checkout: (userId, input) => stubCheckout(userId, input),
       getOrder: async (orderId) => orders.find((o) => o.id === orderId) ?? null,
       getOrders: async (ids) =>
         ids.map((id) => orders.find((o) => o.id === id) ?? null),
@@ -480,15 +638,15 @@ export function createStubClients(): ServiceClients {
         orders.filter((o) => o.storeId === storeId).slice(offset, offset + limit),
       updateOrderStatus: async (orderId, status) => {
         const order = orders.find((o) => o.id === orderId);
-        if (!order) throw new Error("Order not found");
+        if (!order) throw stubError("NOT_FOUND", "Order not found");
         order.status = status;
         return order;
       },
       cancelOrder: async (orderId) => {
         const order = orders.find((o) => o.id === orderId);
-        if (!order) throw new Error("Order not found");
+        if (!order) throw stubError("NOT_FOUND", "Order not found");
         if (!["pending", "confirmed"].includes(order.status)) {
-          throw new Error(`Order in status '${order.status}' cannot be cancelled`);
+          throw stubError("BAD_USER_INPUT", `Order in status '${order.status}' cannot be cancelled`);
         }
         order.status = "cancelled";
         return order;
@@ -506,7 +664,7 @@ export function createStubClients(): ServiceClients {
         const existing = paymentKeys.get(key);
         if (existing) return existing;
         const order = orders.find((o) => o.id === orderId);
-        if (!order) throw new Error("Order not found");
+        if (!order) throw stubError("NOT_FOUND", "Order not found");
         const payment: PaymentDTO = {
           id: nextId("e"), orderId, methodCode,
           status: methodCode === "cod" ? "pending_collection" : "pending",
@@ -518,7 +676,7 @@ export function createStubClients(): ServiceClients {
       },
       confirmCodCollection: async (shipmentId, _actorId) => {
         const shipment = shipments.find((sh) => sh.id === shipmentId);
-        if (!shipment) throw new Error("Shipment not found");
+        if (!shipment) throw stubError("NOT_FOUND", "Shipment not found");
         const order = orders.find((o) => o.id === shipment.orderId);
         if (order) order.paymentStatus = "collected";
         return {
@@ -542,9 +700,10 @@ export function createStubClients(): ServiceClients {
           .slice(offset, offset + limit),
       updateShipmentStatus: async (shipmentId, status) => {
         const shipment = shipments.find((sh) => sh.id === shipmentId);
-        if (!shipment) throw new Error("Shipment not found");
+        if (!shipment) throw stubError("NOT_FOUND", "Shipment not found");
         if (!(SHIPMENT_FLOW[shipment.status] ?? []).includes(status)) {
-          throw new Error(
+          throw stubError(
+            "BAD_USER_INPUT",
             `Shipment cannot move from '${shipment.status}' to '${status}'`,
           );
         }
@@ -556,13 +715,15 @@ export function createStubClients(): ServiceClients {
         return shipment;
       },
     },
+    notification: {
+      listNotifications: async () => [],
+      unreadCount: async () => 0,
+      markAsRead: notWired("notification.markAsRead", SERVICE_ENV_VARS.notification),
+    },
+    inventory: {
+      getStock: async () => null,
+      listStock: async () => [],
+    },
   };
 }
 
-export function createClients(mode: "stub" | "grpc"): ServiceClients {
-  if (mode === "stub") return createStubClients();
-  // TODO(phase-1): build real clients from generated .proto code here,
-  // using AUTH_SERVICE_GRPC / USER_SERVICE_GRPC / STORE_SERVICE_GRPC /
-  // PRODUCT_SERVICE_GRPC endpoints. Interfaces above stay unchanged.
-  throw new Error("GRPC_MODE=grpc is not implemented yet: generated clients pending");
-}

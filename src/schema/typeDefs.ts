@@ -84,10 +84,21 @@ export const typeDefs = /* GraphQL */ `
     variants: [ProductVariant!]!
   }
 
+  """
+  Tokens are returned in the payload for now.
+  TODO: move the refresh token to an HttpOnly cookie (and stop returning it
+  here) once the web/mobile clients are ready for cookie-based refresh.
+  """
   type AuthPayload {
     accessToken: String!
     refreshToken: String!
     user: User!
+  }
+
+  "Multi-store checkout result: one order per store, grouped by checkoutId."
+  type CheckoutResult {
+    checkoutId: ID!
+    orders: [Order!]!
   }
 
   input AddressInput {
@@ -283,6 +294,8 @@ export const typeDefs = /* GraphQL */ `
     register(email: String!, password: String!, displayName: String!): AuthPayload!
     login(email: String!, password: String!): AuthPayload!
     refreshToken(refreshToken: String!): AuthPayload!
+    "Revoke a refresh token (public, like refreshToken)."
+    logout(refreshToken: String!): Boolean!
     updateProfile(displayName: String, phone: String): User!
     addAddress(input: AddressInput!): Address!
     addToWishlist(productId: ID!): Boolean!
@@ -301,8 +314,14 @@ export const typeDefs = /* GraphQL */ `
     updateCartItem(itemId: ID!, quantity: Int!): Cart!
     removeCartItem(itemId: ID!): Cart!
     mergeGuestCart(items: [CartItemInput!]!): Cart!
-    "Place an order from the cart (or IDs+quantities). No price fields exist."
+    """
+    Place an order from the cart (or IDs+quantities). No price fields exist.
+    Returns the first order; use checkoutMultiStore when the cart may span
+    multiple stores so no per-store order is hidden.
+    """
     checkout(input: CheckoutInput!): Order!
+    "Multi-store checkout: every per-store order, grouped by checkoutId."
+    checkoutMultiStore(input: CheckoutInput!): CheckoutResult!
     "Seller: advance an order's status (order:update_status, store-scoped)."
     updateOrderStatus(id: ID!, storeId: ID!, status: String!): Order!
     "Customer cancels own pending/confirmed order (or store member cancels)."

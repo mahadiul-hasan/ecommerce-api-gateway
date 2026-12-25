@@ -19,9 +19,16 @@ The only public entry point of the platform. Web (Next.js) and mobile talk
   max depth 7, max complexity (list fields multiply by page size), and
   pagination hard-capped at 50 items per page.
 - DataLoader (`src/loaders/`) to batch N+1 lookups (e.g. product -> store).
-- gRPC client interfaces + stub implementations (`src/clients/`) so the
-  gateway compiles and runs before the .proto contracts land; flip
-  `GRPC_MODE=grpc` once generated clients exist.
+- Real gRPC clients (`src/clients/grpc-real.ts`) built at runtime from the
+  vendored contracts in `contracts/` (copied from `master/contracts/`,
+  master is the source of truth — see `contracts/README.md`) via
+  `@grpc/proto-loader` + `@grpc/grpc-js`; no code-generation step.
+  Identity is forwarded as metadata (`x-user-id`, `x-permissions`,
+  `x-store-ids`, `x-roles`), every call has a deadline
+  (`GRPC_DEADLINE_MS`, default 5000), and gRPC errors map to GraphQL
+  errors (`NOT_FOUND` / `FORBIDDEN` / `BAD_USER_INPUT` / `UNAVAILABLE` /
+  `INTERNAL`); a down peer yields `UNAVAILABLE`
+  "service temporarily unavailable", never a gateway crash.
 - Rate limiting (`src/rate-limit.ts`): per-IP/per-user fixed window,
   Redis-backed in production, in-memory fallback for local/single node.
 
@@ -56,7 +63,7 @@ The only public entry point of the platform. Web (Next.js) and mobile talk
 - Stub mode is stateful in-memory (cart, checkout with idempotency-key
   replay, seeded order/shipments for `customer-1`/`delivery-1`) with
   server-side price/total computation, so the web app can develop against
-  the real schema before cart/order/payment/shipping gRPC clients land.
+  the real schema before every service is wired.
 
 ## Price rule
 No mutation accepts a price from the client for charging purposes. Seller
@@ -65,11 +72,48 @@ permission) and is stored server-side in product-service; checkout re-reads
 prices server-side, quotes delivery from shipping-service, and computes
 the total itself. The schema has no client-supplied charge amount anywhere.
 
+## Wiring services (one by one)
+A service is called over gRPC **only when its `*_SERVICE_ADDR` env var is
+explicitly set** (`AUTH_SERVICE_ADDR=localhost:50051`, `USER_` 50052,
+`STORE_` 50053, `PRODUCT_` 50054, `NOTIFICATION_` 50055, `CART_` 50056,
+`INVENTORY_` 50057, `ORDER_` 50058, `PAYMENT_` 50059, `SHIPPING_` 50060).
+Unset = stub mode for that service; boot logs and `/healthz` report the
+mode per service. This keeps the gateway bootable standalone and lets a
+low-RAM dev PC wire 2-3 services at a time. Mixed wiring works: e.g. real
+product-service + stub store-service joins in one query. The old
+`GRPC_MODE` / `*_SERVICE_GRPC` vars are ignored.
+
+Store scope: when `STORE_SERVICE_ADDR` is set, store-scoped fields verify
+membership via store-service `CheckStoreAccess` (cached per request,
+authoritative over JWT claims, fail-closed on peer error); in stub mode
+the JWT membership claims are used. Cart display prices are joined live
+from product-service (cart.proto carries no prices); checkout sends IDs +
+quantities + idempotency key to order-service, which re-reads prices and
+splits multi-store carts into one order per store — use
+`checkoutMultiStore` to receive every per-store order (`checkout` returns
+the first, for single-store compatibility). Auth: `register` / `login` /
+`refreshToken` / `logout` call auth-service when wired; tokens are
+returned in `AuthPayload` for now — TODO move the refresh token to an
+HttpOnly cookie once clients are ready.
+
+Known contract gaps (fail loudly with `UNAVAILABLE`, never fake data):
+`setCommissionRate` (no commission RPC in store.proto), `myShipments`
+(no customer shipment list in shipping.proto), `brands` returns `[]`
+(brand is free text on the product; `Product.brand` resolves from it),
+`myStores` lists owned stores only (store.proto filters by owner), and
+batch lookups fan out parallel single-get RPCs behind DataLoader (no
+batch RPCs in the contracts). Address city/line2 map to proto
+division/area (lossy). Notification/inventory clients are wired but have
+no GraphQL surface yet. gRPC channels are plaintext (private network /
+mesh TLS is a deployment concern).
+
 ## Run locally
 ```bash
 cp .env.example .env
 npm install
 npm run dev   # GraphQL: http://localhost:4000/graphql  Health: /healthz
+npm test      # permission guardrails + fake-gRPC-server resolver tests
 ```
-With `GRPC_MODE=stub` the gateway serves placeholder data so the web app can
-be developed before the services are wired.
+With no `*_SERVICE_ADDR` set, every service is in stub mode and the
+gateway serves placeholder data so the web app can be developed before
+the services are wired.

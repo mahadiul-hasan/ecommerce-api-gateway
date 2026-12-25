@@ -13,6 +13,7 @@ WORKDIR /app
 RUN addgroup -S app && adduser -S app -G app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY contracts ./contracts
 COPY package.json ./
 USER app
 EXPOSE 4000

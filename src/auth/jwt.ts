@@ -12,6 +12,11 @@ export type StoreRole = "owner" | "manager" | "staff" | "delivery";
 export interface StoreMembershipClaim {
   storeId: string;
   role: StoreRole;
+  /**
+   * Store-scoped permissions reported by store-service CheckStoreAccess.
+   * When present they are authoritative over the role bundle.
+   */
+  permissions?: string[];
 }
 
 export interface AuthContext {
@@ -24,9 +29,10 @@ export interface AuthContext {
    */
   permissions: string[];
   /**
-   * Store memberships for store-scope checks. auth-service does not embed
-   * these yet: TODO(phase-1) populate via store-service CheckStoreAccess
-   * (master/contracts/store.proto) or embed in the token at login.
+   * Store memberships for store-scope checks. When STORE_SERVICE_ADDR is
+   * set, the gateway verifies/populates these per request via
+   * store-service CheckStoreAccess instead of trusting JWT claims only;
+   * in stub mode the JWT claims are used as-is.
    */
   storeMemberships: StoreMembershipClaim[];
 }

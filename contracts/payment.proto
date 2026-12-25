@@ -1,0 +1,212 @@
+// Payment service contract — platform.v1 (Phase 2)
+// Contract-first: services generate code from this file in their own repo.
+// Breaking changes require a new package version (platform.v2).
+syntax = "proto3";
+
+package platform.v1;
+
+import "common.proto";
+
+option go_package = "example.com/platform/contracts/gen/go/platformv1;platformv1";
+
+// Adapter-based payments. Cash on Delivery (COD) is the first adapter;
+// other gateways plug in behind the same interface without changing order
+// logic. Enabled methods and their configuration are managed by the super
+// admin only (payment:manage_methods).
+//
+// The amount is always computed server-side from the order — a client
+// never sends an amount when initiating a payment. Provider credentials
+// are referenced by secret name (resolved from the environment / secret
+// manager by the service) and are never stored or returned in plaintext.
+service PaymentService {
+  // Enabled methods for checkout display (no configuration/secrets).
+  rpc ListEnabledMethods(ListEnabledMethodsRequest)
+      returns (ListEnabledMethodsResponse);
+  rpc InitiatePayment(InitiatePaymentRequest) returns (InitiatePaymentResponse);
+  // Re-check a payment with its adapter (e.g. after a redirect back).
+  rpc VerifyPayment(VerifyPaymentRequest) returns (Payment);
+  // Provider webhook, forwarded raw by the gateway. The adapter verifies
+  // the signature server-side before anything is trusted.
+  rpc HandleWebhook(HandleWebhookRequest) returns (HandleWebhookResponse);
+  rpc GetPayment(GetPaymentRequest) returns (Payment);
+  rpc ListPayments(ListPaymentsRequest) returns (ListPaymentsResponse);
+  // COD: the delivery person (or seller) confirms cash was collected.
+  // Requires payment:confirm_collection.
+  rpc ConfirmCashCollected(ConfirmCashCollectedRequest) returns (Payment);
+  // Refund via the original adapter. Requires payment:refund.
+  rpc RefundPayment(RefundPaymentRequest) returns (Payment);
+
+  // Super-admin method management (payment:manage_methods).
+  rpc ListPaymentMethods(ListPaymentMethodsRequest)
+      returns (ListPaymentMethodsResponse);
+  rpc CreatePaymentMethod(CreatePaymentMethodRequest)
+      returns (PaymentMethodConfig);
+  rpc UpdatePaymentMethod(UpdatePaymentMethodRequest)
+      returns (PaymentMethodConfig);
+  rpc SetPaymentMethodEnabled(SetPaymentMethodEnabledRequest)
+      returns (PaymentMethodConfig);
+}
+
+enum PaymentStatus {
+  PAYMENT_STATUS_UNSPECIFIED = 0;
+  PAYMENT_STATUS_PENDING = 1;
+  PAYMENT_STATUS_AWAITING_COLLECTION = 2; // COD: collect on delivery
+  PAYMENT_STATUS_PAID = 3;
+  PAYMENT_STATUS_FAILED = 4;
+  PAYMENT_STATUS_CANCELLED = 5;
+  PAYMENT_STATUS_PARTIALLY_REFUNDED = 6;
+  PAYMENT_STATUS_REFUNDED = 7;
+}
+
+// Public view of a payment method, safe to show at checkout.
+message PaymentMethod {
+  string code = 1;         // e.g. "cod"
+  string display_name = 2; // e.g. "Cash on Delivery"
+  string adapter = 3;      // adapter implementation key, e.g. "cod"
+  string instructions = 4; // shown to the customer, English
+  int32 sort_order = 5;
+}
+
+// Super-admin view. secret_refs maps a config key to the NAME of the
+// secret in the environment / secret manager (e.g. "api_key" ->
+// "PAYMENT_EXAMPLE_API_KEY"); values are never returned.
+message PaymentMethodConfig {
+  string code = 1;
+  string display_name = 2;
+  string adapter = 3;
+  bool is_enabled = 4;
+  string instructions = 5;
+  int32 sort_order = 6;
+  map<string, string> secret_refs = 7;       // config key -> secret name
+  map<string, string> non_secret_config = 8; // e.g. merchant id, mode
+  int64 created_at = 9;
+  int64 updated_at = 10;
+}
+
+message Payment {
+  string payment_id = 1;
+  string order_id = 2;
+  string store_id = 3;
+  string customer_user_id = 4;
+  string method_code = 5;
+  PaymentStatus status = 6;
+  Money amount = 7; // computed server-side from the order grand total
+  Money refunded_amount = 8;
+  string provider_reference = 9; // adapter/provider transaction reference
+  string collected_by_user_id = 10; // COD: who collected the cash
+  int64 collected_at = 11;          // unix seconds, 0 = not collected
+  int64 created_at = 12;
+  int64 updated_at = 13;
+}
+
+message ListEnabledMethodsRequest {}
+
+message ListEnabledMethodsResponse { repeated PaymentMethod methods = 1; }
+
+message InitiatePaymentRequest {
+  string customer_user_id = 1;
+  string order_id = 2;
+  string method_code = 3; // must be an enabled method
+  // Same key + order returns the existing payment instead of creating a
+  // second one. Note: no amount field — the server reads the order total.
+  string idempotency_key = 4;
+}
+
+message InitiatePaymentResponse {
+  Payment payment = 1;
+  // For redirect-based adapters; empty for COD.
+  string redirect_url = 2;
+  // Adapter-specific, non-secret fields the client needs to continue
+  // (e.g. a session id). Never contains provider credentials.
+  map<string, string> provider_payload = 3;
+}
+
+message VerifyPaymentRequest {
+  string actor_user_id = 1;
+  string payment_id = 2;
+  string provider_reference = 3; // optional, from the provider redirect
+}
+
+message HandleWebhookRequest {
+  string method_code = 1;
+  map<string, string> headers = 2; // forwarded as received (signature etc.)
+  bytes raw_body = 3;              // exact bytes; signature is over these
+}
+
+message HandleWebhookResponse {
+  bool accepted = 1; // signature valid and event processed (or duplicate)
+  string payment_id = 2;
+  PaymentStatus status = 3;
+}
+
+message GetPaymentRequest {
+  string actor_user_id = 1;
+  string payment_id = 2;
+}
+
+message ListPaymentsRequest {
+  PaginationRequest pagination = 1;
+  string actor_user_id = 2;
+  string customer_user_id = 3; // filter (own payments, or admin)
+  string store_id = 4;         // filter (store-scoped seller view)
+  string order_id = 5;         // filter
+  PaymentStatus status = 6;    // UNSPECIFIED = all statuses
+}
+
+message ListPaymentsResponse {
+  repeated Payment payments = 1;
+  PaginationResponse pagination = 2;
+}
+
+message ConfirmCashCollectedRequest {
+  string actor_user_id = 1; // delivery person or seller
+  string payment_id = 2;    // or identify the payment by order:
+  string order_id = 3;
+  string note = 4;
+}
+
+message RefundPaymentRequest {
+  string actor_user_id = 1; // must hold payment:refund
+  string payment_id = 2;
+  // Optional partial-refund amount (seller/admin only, capped server-side
+  // at the paid amount). Empty = refund the full remaining amount.
+  Money refund_amount = 3;
+  string reason = 4; // required
+  string idempotency_key = 5;
+}
+
+message ListPaymentMethodsRequest {
+  string actor_user_id = 1; // super admin (payment:manage_methods)
+}
+
+message ListPaymentMethodsResponse {
+  repeated PaymentMethodConfig methods = 1; // including disabled methods
+}
+
+message CreatePaymentMethodRequest {
+  string actor_user_id = 1; // super admin (payment:manage_methods)
+  string code = 2;          // unique, e.g. "cod"
+  string display_name = 3;
+  string adapter = 4;
+  bool is_enabled = 5;
+  string instructions = 6;
+  int32 sort_order = 7;
+  map<string, string> secret_refs = 8;       // config key -> secret NAME
+  map<string, string> non_secret_config = 9;
+}
+
+message UpdatePaymentMethodRequest {
+  string actor_user_id = 1; // super admin (payment:manage_methods)
+  string code = 2;          // method to update; code itself is immutable
+  string display_name = 3;
+  string instructions = 4;
+  int32 sort_order = 5;
+  map<string, string> secret_refs = 6;       // config key -> secret NAME
+  map<string, string> non_secret_config = 7;
+}
+
+message SetPaymentMethodEnabledRequest {
+  string actor_user_id = 1; // super admin (payment:manage_methods)
+  string code = 2;
+  bool is_enabled = 3;
+}

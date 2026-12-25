@@ -1,0 +1,187 @@
+// Order service contract — platform.v1 (Phase 2)
+// Contract-first: services generate code from this file in their own repo.
+// Breaking changes require a new package version (platform.v2).
+syntax = "proto3";
+
+package platform.v1;
+
+import "common.proto";
+
+option go_package = "example.com/platform/contracts/gen/go/platformv1;platformv1";
+
+// Checkout and orders.
+//
+// A client sends ONLY ids and quantities (via a cart, or directly), an
+// address_id, a payment method code and an idempotency key. There are no
+// client-supplied price/total fields anywhere in the request messages:
+// unit prices are re-read from the product service, delivery charges are
+// quoted by the shipping service, stock is reserved via the inventory
+// service, and all totals are computed here, server-side.
+// A multi-store checkout splits into one order per store, grouped by a
+// shared checkout_id.
+service OrderService {
+  rpc Checkout(CheckoutRequest) returns (CheckoutResponse);
+  rpc GetOrder(GetOrderRequest) returns (Order);
+  rpc GetCheckout(GetCheckoutRequest) returns (CheckoutResponse);
+  // Customer's own orders (order:read_own).
+  rpc ListCustomerOrders(ListCustomerOrdersRequest)
+      returns (ListOrdersResponse);
+  // A store's orders (order:read, store-scoped).
+  rpc ListStoreOrders(ListStoreOrdersRequest) returns (ListOrdersResponse);
+  // Status machine: pending -> confirmed -> packed -> shipped -> delivered,
+  // with cancelled / returned as terminal side states. Invalid transitions
+  // are rejected server-side. Requires order:update_status (store-scoped).
+  rpc UpdateOrderStatus(UpdateOrderStatusRequest) returns (Order);
+  // Customer (own order, before shipping) or store/admin cancellation.
+  // Requires order:cancel; releases reserved stock via events.
+  rpc CancelOrder(CancelOrderRequest) returns (Order);
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_PENDING = 1;
+  ORDER_STATUS_CONFIRMED = 2;
+  ORDER_STATUS_PACKED = 3;
+  ORDER_STATUS_SHIPPED = 4;
+  ORDER_STATUS_DELIVERED = 5;
+  ORDER_STATUS_CANCELLED = 6;
+  ORDER_STATUS_RETURNED = 7;
+}
+
+// Mirrored from the payment service via events; the payment service remains
+// the source of truth for payment state.
+enum OrderPaymentStatus {
+  ORDER_PAYMENT_STATUS_UNSPECIFIED = 0;
+  ORDER_PAYMENT_STATUS_UNPAID = 1;
+  ORDER_PAYMENT_STATUS_PENDING = 2;
+  ORDER_PAYMENT_STATUS_AWAITING_COLLECTION = 3; // COD: pay on delivery
+  ORDER_PAYMENT_STATUS_PAID = 4;
+  ORDER_PAYMENT_STATUS_FAILED = 5;
+  ORDER_PAYMENT_STATUS_REFUNDED = 6;
+}
+
+message OrderItem {
+  string product_id = 1;
+  string variant_id = 2; // empty for a product without variants
+  // Snapshots taken at checkout so later product edits never rewrite an
+  // existing order.
+  string name_snapshot = 3;
+  string sku_snapshot = 4;
+  int32 quantity = 5;
+  Money unit_price = 6; // server-side price at checkout time
+  Money line_total = 7; // unit_price * quantity, computed server-side
+}
+
+// Delivery address snapshot taken at checkout (from the user service
+// address book), so later address edits never rewrite an existing order.
+message OrderAddressSnapshot {
+  string address_id = 1;
+  string recipient_name = 2;
+  string phone = 3;
+  string division = 4;
+  string district = 5;
+  string area = 6;
+  string street_address = 7;
+  string postal_code = 8;
+}
+
+message OrderStatusHistoryEntry {
+  OrderStatus status = 1;
+  string note = 2;
+  string actor_user_id = 3; // empty for system transitions
+  int64 created_at = 4;     // unix seconds
+}
+
+message Order {
+  string order_id = 1;
+  string checkout_id = 2; // groups the per-store orders of one checkout
+  string customer_user_id = 3;
+  string store_id = 4;
+  OrderStatus status = 5;
+  repeated OrderItem items = 6;
+  // All amounts computed server-side at checkout; integer minor units.
+  Money subtotal = 7;
+  Money delivery_charge = 8;
+  Money discount_total = 9;
+  Money grand_total = 10; // subtotal + delivery_charge - discount_total
+  OrderAddressSnapshot delivery_address = 11;
+  string payment_method_code = 12; // e.g. "cod"
+  OrderPaymentStatus payment_status = 13;
+  string customer_note = 14;
+  string cancel_reason = 15; // set when status is CANCELLED
+  repeated OrderStatusHistoryEntry status_history = 16;
+  int64 placed_at = 17; // unix seconds
+  int64 updated_at = 18;
+}
+
+// One line of a direct (no-cart) checkout: ids and quantity only.
+message CheckoutItem {
+  string product_id = 1;
+  string variant_id = 2;
+  int32 quantity = 3;
+}
+
+message CheckoutRequest {
+  string customer_user_id = 1;
+  // Exactly one of cart_id / items must be set.
+  string cart_id = 2;
+  repeated CheckoutItem items = 3;
+  string address_id = 4;         // from the customer's address book
+  string payment_method_code = 5; // e.g. "cod"; must be an enabled method
+  string idempotency_key = 6;    // same key + customer = same checkout
+  string customer_note = 7;
+}
+
+message CheckoutResponse {
+  string checkout_id = 1;
+  repeated Order orders = 2; // one order per store in the checkout
+  int64 created_at = 3;
+}
+
+message GetOrderRequest {
+  string actor_user_id = 1;
+  string order_id = 2;
+  // When set, the actor must be a member of this store (seller view);
+  // when empty, the actor must be the customer who placed the order
+  // (or an admin).
+  string store_id = 3;
+}
+
+message GetCheckoutRequest {
+  string customer_user_id = 1;
+  string checkout_id = 2;
+}
+
+message ListCustomerOrdersRequest {
+  PaginationRequest pagination = 1;
+  string customer_user_id = 2;
+  OrderStatus status = 3; // UNSPECIFIED = all statuses
+}
+
+message ListStoreOrdersRequest {
+  PaginationRequest pagination = 1;
+  string actor_user_id = 2; // must hold order:read for store_id
+  string store_id = 3;
+  OrderStatus status = 4;   // UNSPECIFIED = all statuses
+  string search = 5;        // order_id substring
+}
+
+message ListOrdersResponse {
+  repeated Order orders = 1;
+  PaginationResponse pagination = 2;
+}
+
+message UpdateOrderStatusRequest {
+  string actor_user_id = 1; // must hold order:update_status for store_id
+  string order_id = 2;
+  string store_id = 3;
+  OrderStatus new_status = 4;
+  string note = 5;
+}
+
+message CancelOrderRequest {
+  string actor_user_id = 1;
+  string order_id = 2;
+  string store_id = 3; // set for store/admin cancellation; empty = customer
+  string reason = 4;   // required
+}

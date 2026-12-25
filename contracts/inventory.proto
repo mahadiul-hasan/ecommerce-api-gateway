@@ -1,0 +1,185 @@
+// Inventory service contract — platform.v1 (Phase 2)
+// Contract-first: services generate code from this file in their own repo.
+// Breaking changes require a new package version (platform.v2).
+syntax = "proto3";
+
+package platform.v1;
+
+import "common.proto";
+
+option go_package = "example.com/platform/contracts/gen/go/platformv1;platformv1";
+
+// Per-store stock per product variant, with time-boxed reservations.
+//
+// Stock is store-scoped: a variant's stock belongs to the store that sells
+// it. Checkout reserves stock (reservation expires if payment/order
+// confirmation does not complete in time), order confirmation converts the
+// reservation into a sale, and cancellation/expiry releases it back.
+// Every change writes an append-only stock movement for audit.
+service InventoryService {
+  rpc GetStock(GetStockRequest) returns (StockLevel);
+  rpc ListStock(ListStockRequest) returns (ListStockResponse);
+  // Manual adjustment by store staff (restock, damage, correction, ...).
+  // Requires inventory:adjust for store_id.
+  rpc AdjustStock(AdjustStockRequest) returns (StockLevel);
+  // Reserve stock for an order/checkout. All-or-nothing across items:
+  // if any item cannot be fully reserved, nothing is reserved and the
+  // error detail names the short items. Idempotent on idempotency_key.
+  rpc ReserveStock(ReserveStockRequest) returns (ReserveStockResponse);
+  rpc ReleaseReservation(ReleaseReservationRequest) returns (Empty);
+  rpc ConfirmReservation(ConfirmReservationRequest) returns (Empty);
+  rpc ListStockMovements(ListStockMovementsRequest)
+      returns (ListStockMovementsResponse);
+  rpc ListLowStock(ListLowStockRequest) returns (ListLowStockResponse);
+}
+
+enum ReservationStatus {
+  RESERVATION_STATUS_UNSPECIFIED = 0;
+  RESERVATION_STATUS_ACTIVE = 1;
+  RESERVATION_STATUS_CONFIRMED = 2; // converted into a sale
+  RESERVATION_STATUS_RELEASED = 3;  // given back (cancel/manual)
+  RESERVATION_STATUS_EXPIRED = 4;   // TTL elapsed without confirmation
+}
+
+enum StockMovementType {
+  STOCK_MOVEMENT_TYPE_UNSPECIFIED = 0;
+  STOCK_MOVEMENT_TYPE_ADJUSTMENT = 1;  // manual adjust (see reason)
+  STOCK_MOVEMENT_TYPE_RESERVED = 2;
+  STOCK_MOVEMENT_TYPE_RELEASED = 3;
+  STOCK_MOVEMENT_TYPE_SOLD = 4;        // reservation confirmed
+  STOCK_MOVEMENT_TYPE_RETURNED = 5;    // customer return back to stock
+}
+
+enum StockAdjustReason {
+  STOCK_ADJUST_REASON_UNSPECIFIED = 0;
+  STOCK_ADJUST_REASON_RESTOCK = 1;
+  STOCK_ADJUST_REASON_DAMAGED = 2;
+  STOCK_ADJUST_REASON_LOST = 3;
+  STOCK_ADJUST_REASON_CORRECTION = 4; // stock-count correction
+  STOCK_ADJUST_REASON_RETURNED = 5;
+  STOCK_ADJUST_REASON_OTHER = 6;      // note is required for this reason
+}
+
+message StockLevel {
+  string store_id = 1;
+  string product_id = 2;
+  string variant_id = 3; // empty for a product without variants
+  string sku = 4;
+  int32 quantity_on_hand = 5;
+  int32 quantity_reserved = 6;  // held by active reservations
+  int32 quantity_available = 7; // on_hand - reserved, computed server-side
+  int32 low_stock_threshold = 8;
+  int64 updated_at = 9; // unix seconds
+}
+
+message StockReservation {
+  string reservation_id = 1;
+  string order_id = 2; // order (or checkout) the stock is held for
+  string store_id = 3;
+  string product_id = 4;
+  string variant_id = 5;
+  int32 quantity = 6;
+  ReservationStatus status = 7;
+  int64 expires_at = 8; // unix seconds
+  int64 created_at = 9;
+  int64 updated_at = 10;
+}
+
+message StockMovement {
+  string movement_id = 1;
+  string store_id = 2;
+  string product_id = 3;
+  string variant_id = 4;
+  StockMovementType type = 5;
+  int32 quantity_delta = 6; // signed change to quantity_on_hand
+  int32 quantity_after = 7; // quantity_on_hand after this movement
+  StockAdjustReason reason = 8; // for manual adjustments
+  string note = 9;
+  string reference_id = 10;   // order_id / reservation_id, when applicable
+  string actor_user_id = 11;  // empty for system movements (expiry)
+  int64 created_at = 12;
+}
+
+message GetStockRequest {
+  string store_id = 1;
+  string product_id = 2;
+  string variant_id = 3;
+}
+
+message ListStockRequest {
+  PaginationRequest pagination = 1;
+  string store_id = 2; // required: stock is always store-scoped
+  string search = 3;   // product_id / sku substring
+  bool only_low_stock = 4;
+}
+
+message ListStockResponse {
+  repeated StockLevel items = 1;
+  PaginationResponse pagination = 2;
+}
+
+message AdjustStockRequest {
+  string actor_user_id = 1; // must hold inventory:adjust for store_id
+  string store_id = 2;
+  string product_id = 3;
+  string variant_id = 4;
+  // Signed change, e.g. +50 restock, -2 damaged. The server rejects an
+  // adjustment that would take available stock below zero.
+  int32 quantity_delta = 5;
+  StockAdjustReason reason = 6;
+  string note = 7;
+  // Optional; when set (non-zero) also updates the low-stock threshold.
+  int32 low_stock_threshold = 8;
+}
+
+message ReserveStockItem {
+  string store_id = 1;
+  string product_id = 2;
+  string variant_id = 3;
+  int32 quantity = 4;
+}
+
+message ReserveStockRequest {
+  string order_id = 1;
+  repeated ReserveStockItem items = 2;
+  // Reservation lifetime; 0 = server default. Expired reservations are
+  // released automatically and publish stock.released.
+  int32 ttl_seconds = 3;
+  string idempotency_key = 4;
+}
+
+message ReserveStockResponse { repeated StockReservation reservations = 1; }
+
+message ReleaseReservationRequest {
+  string reservation_id = 1; // release one reservation, or:
+  string order_id = 2;       // release every active reservation for an order
+  string reason = 3;         // e.g. "order_cancelled", "manual"
+}
+
+message ConfirmReservationRequest {
+  string reservation_id = 1; // confirm one reservation, or:
+  string order_id = 2;       // confirm every active reservation for an order
+}
+
+message ListStockMovementsRequest {
+  PaginationRequest pagination = 1;
+  string store_id = 2; // required: movements are store-scoped
+  string product_id = 3;
+  string variant_id = 4;
+  StockMovementType type = 5; // UNSPECIFIED = all types
+}
+
+message ListStockMovementsResponse {
+  repeated StockMovement movements = 1;
+  PaginationResponse pagination = 2;
+}
+
+message ListLowStockRequest {
+  PaginationRequest pagination = 1;
+  string store_id = 2; // required
+}
+
+message ListLowStockResponse {
+  repeated StockLevel items = 1;
+  PaginationResponse pagination = 2;
+}

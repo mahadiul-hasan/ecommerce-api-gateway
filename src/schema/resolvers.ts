@@ -1,9 +1,12 @@
 import type { AuthContext } from "../auth/jwt.js";
 import {
+  FIELD_PERMISSIONS,
   forbidden,
   hasStorePermission,
   requireFieldPermission,
+  type Permission,
 } from "../auth/permissions.js";
+import { createLoaders } from "../loaders/index.js";
 import type {
   CartItemDTO, CartItemInputDTO, OrderDTO, OrderItemDTO, ProductDTO,
   ServiceClients, ShipmentDTO, StoreDTO, UserDTO,
@@ -11,15 +14,110 @@ import type {
 import type { Loaders } from "../loaders/index.js";
 import { clampPageSize } from "../validation/limits.js";
 
-// Resolver context: built per request in src/index.ts.
+// Resolver context: built per request via createGatewayContext (src/index.ts).
 export interface GatewayContext {
   auth: AuthContext;
   clients: ServiceClients;
   loaders: Loaders;
   maxPageSize: number;
+  /**
+   * store-service CheckStoreAccess, cached per request, or null in store
+   * stub mode (STORE_SERVICE_ADDR unset) where JWT membership claims are
+   * used instead. A successful check also populates auth.storeMemberships
+   * from the service's answer.
+   */
+  checkStoreAccess: ((storeId: string, permission: string) => Promise<boolean>) | null;
 }
 
 type Ctx = GatewayContext;
+
+export function createGatewayContext(opts: {
+  auth: AuthContext;
+  clients: ServiceClients;
+  maxPageSize: number;
+  ip?: string;
+  userAgent?: string;
+}): GatewayContext {
+  // Clone so per-request membership population never mutates shared state.
+  const auth: AuthContext = {
+    ...opts.auth,
+    permissions: [...opts.auth.permissions],
+    storeMemberships: opts.auth.storeMemberships.map((m) => ({ ...m })),
+  };
+  const clients = opts.clients.forRequest(auth, {
+    ip: opts.ip,
+    userAgent: opts.userAgent,
+  });
+  let checkStoreAccess: GatewayContext["checkStoreAccess"] = null;
+  if (clients.checkStoreAccess) {
+    const rawCheck = clients.checkStoreAccess;
+    const cache = new Map<string, Promise<boolean>>();
+    checkStoreAccess = (storeId, permission) => {
+      const key = `${storeId}:${permission}`;
+      let pending = cache.get(key);
+      if (!pending) {
+        pending = (async () => {
+          const result = await rawCheck(storeId, permission);
+          if (result.role || result.permissions.length > 0) {
+            const membership = {
+              storeId,
+              role: result.role ?? ("staff" as const),
+              permissions: result.permissions,
+            };
+            const existing = auth.storeMemberships.findIndex(
+              (m) => m.storeId === storeId,
+            );
+            if (existing >= 0) auth.storeMemberships[existing] = membership;
+            else auth.storeMemberships.push(membership);
+          }
+          return result.allowed;
+        })();
+        cache.set(key, pending);
+      }
+      return pending;
+    };
+  }
+  return {
+    auth,
+    clients,
+    loaders: createLoaders(clients),
+    maxPageSize: opts.maxPageSize,
+    checkStoreAccess,
+  };
+}
+
+/**
+ * Store-scope decision: when store-service is wired, CheckStoreAccess is
+ * authoritative (JWT claims alone never grant store access); in stub mode
+ * fall back to the JWT membership claims. Peer failure propagates as
+ * UNAVAILABLE (fail closed), never as a silent allow.
+ */
+async function hasStoreAccess(
+  ctx: Ctx,
+  storeId: string,
+  permission: Permission,
+): Promise<boolean> {
+  if (ctx.checkStoreAccess) return ctx.checkStoreAccess(storeId, permission);
+  return hasStorePermission(ctx.auth, storeId, permission);
+}
+
+/** requireFieldPermission for store-scoped fields, via CheckStoreAccess. */
+async function requireStoreField(
+  ctx: Ctx,
+  field: string,
+  storeId: string,
+): Promise<void> {
+  if (!ctx.checkStoreAccess) {
+    requireFieldPermission(ctx.auth, field, { storeId });
+    return;
+  }
+  if (!ctx.auth.userId) throw forbidden("Authentication required");
+  const rule = FIELD_PERMISSIONS[field];
+  if (!rule) return; // public field
+  if (!(await ctx.checkStoreAccess(storeId, rule.permission))) {
+    throw forbidden(`Missing permission '${rule.permission}' in this store`);
+  }
+}
 
 // Platform staff may read any order/shipment for support/finance work.
 // (Customers also hold order:read/shipping:read for their OWN data, so
@@ -33,18 +131,18 @@ function isPlatformStaff(ctx: Ctx): boolean {
   );
 }
 
-function assertCanViewOrder(ctx: Ctx, order: OrderDTO): void {
+async function assertCanViewOrder(ctx: Ctx, order: OrderDTO): Promise<void> {
   if (order.customerId === ctx.auth.userId) return;
   if (isPlatformStaff(ctx)) return;
-  if (hasStorePermission(ctx.auth, order.storeId, "order:read")) return;
+  if (await hasStoreAccess(ctx, order.storeId, "order:read")) return;
   throw forbidden("Cannot access this order");
 }
 
-function assertCanViewShipment(ctx: Ctx, shipment: ShipmentDTO): void {
+async function assertCanViewShipment(ctx: Ctx, shipment: ShipmentDTO): Promise<void> {
   if (shipment.customerId === ctx.auth.userId) return;
   if (shipment.deliveryPersonId === ctx.auth.userId) return; // own delivery
   if (isPlatformStaff(ctx)) return;
-  if (hasStorePermission(ctx.auth, shipment.storeId, "shipping:read")) return;
+  if (await hasStoreAccess(ctx, shipment.storeId, "shipping:read")) return;
   throw forbidden("Cannot access this shipment");
 }
 
@@ -132,17 +230,15 @@ export const resolvers = {
       requireFieldPermission(ctx.auth, "Query.order");
       const order = await ctx.loaders.orderById.load(args.id);
       if (!order) return null;
-      assertCanViewOrder(ctx, order);
+      await assertCanViewOrder(ctx, order);
       return order;
     },
-    storeOrders: (
+    storeOrders: async (
       _: unknown,
       args: { storeId: string; first?: number; offset?: number },
       ctx: Ctx,
     ) => {
-      requireFieldPermission(ctx.auth, "Query.storeOrders", {
-        storeId: args.storeId,
-      });
+      await requireStoreField(ctx, "Query.storeOrders", args.storeId);
       return ctx.clients.orders.listStoreOrders(
         args.storeId,
         clampPageSize(args.first, ctx.maxPageSize),
@@ -165,7 +261,7 @@ export const resolvers = {
       requireFieldPermission(ctx.auth, "Query.shipment");
       const shipment = await ctx.loaders.shipmentById.load(args.id);
       if (!shipment) return null;
-      assertCanViewShipment(ctx, shipment);
+      await assertCanViewShipment(ctx, shipment);
       return shipment;
     },
     myDeliveries: (_: unknown, args: { first?: number; offset?: number }, ctx: Ctx) => {
@@ -188,11 +284,10 @@ export const resolvers = {
     ) => ctx.clients.auth.register(args.email, args.password, args.displayName),
     login: (_: unknown, args: { email: string; password: string }, ctx: Ctx) =>
       ctx.clients.auth.login(args.email, args.password),
-    refreshToken: async (_: unknown, args: { refreshToken: string }, ctx: Ctx) => {
-      const tokens = await ctx.clients.auth.refresh(args.refreshToken);
-      // TODO(phase-1): resolve user from the new access token claims.
-      return { ...tokens, user: null };
-    },
+    refreshToken: (_: unknown, args: { refreshToken: string }, ctx: Ctx) =>
+      ctx.clients.auth.refresh(args.refreshToken),
+    logout: (_: unknown, args: { refreshToken: string }, ctx: Ctx) =>
+      ctx.clients.auth.logout(args.refreshToken),
     updateProfile: (
       _: unknown,
       args: { displayName?: string; phone?: string },
@@ -228,9 +323,7 @@ export const resolvers = {
       args: { storeId: string; userId: string; role: string },
       ctx: Ctx,
     ) => {
-      requireFieldPermission(ctx.auth, "Mutation.inviteStoreMember", {
-        storeId: args.storeId,
-      });
+      await requireStoreField(ctx, "Mutation.inviteStoreMember", args.storeId);
       await ctx.clients.stores.inviteMember(
         args.storeId, args.userId, args.role, ctx.auth.userId!,
       );
@@ -244,35 +337,29 @@ export const resolvers = {
       requireFieldPermission(ctx.auth, "Mutation.setCommissionRate");
       return ctx.clients.stores.setCommissionRate(args.storeId, args.commissionRateBps);
     },
-    createProduct: (
+    createProduct: async (
       _: unknown,
       args: { input: Omit<ProductDTO, "id" | "status"> },
       ctx: Ctx,
     ) => {
       // Store-scope: seller may only create products in their own store.
-      requireFieldPermission(ctx.auth, "Mutation.createProduct", {
-        storeId: args.input.storeId,
-      });
+      await requireStoreField(ctx, "Mutation.createProduct", args.input.storeId);
       return ctx.clients.products.createProduct(args.input);
     },
-    updateProduct: (
+    updateProduct: async (
       _: unknown,
       args: { id: string; storeId: string; input: Partial<ProductDTO> },
       ctx: Ctx,
     ) => {
-      requireFieldPermission(ctx.auth, "Mutation.updateProduct", {
-        storeId: args.storeId,
-      });
+      await requireStoreField(ctx, "Mutation.updateProduct", args.storeId);
       return ctx.clients.products.updateProduct(args.id, args.input);
     },
-    deleteProduct: (
+    deleteProduct: async (
       _: unknown,
       args: { id: string; storeId: string },
       ctx: Ctx,
     ) => {
-      requireFieldPermission(ctx.auth, "Mutation.deleteProduct", {
-        storeId: args.storeId,
-      });
+      await requireStoreField(ctx, "Mutation.deleteProduct", args.storeId);
       return ctx.clients.products.deleteProduct(args.id);
     },
     // --- Phase 2: cart (own-data; IDs + quantities only, never prices) ---
@@ -321,30 +408,48 @@ export const resolvers = {
       requireFieldPermission(ctx.auth, "Mutation.checkout");
       return ctx.clients.orders.checkout(ctx.auth.userId!, args.input);
     },
+    checkoutMultiStore: (
+      _: unknown,
+      args: {
+        input: {
+          addressId: string;
+          paymentMethodCode: string;
+          idempotencyKey: string;
+          items?: CartItemInputDTO[] | null;
+        };
+      },
+      ctx: Ctx,
+    ) => {
+      requireFieldPermission(ctx.auth, "Mutation.checkoutMultiStore");
+      return ctx.clients.orders.checkoutOrders(ctx.auth.userId!, args.input);
+    },
     updateOrderStatus: async (
       _: unknown,
       args: { id: string; storeId: string; status: string },
       ctx: Ctx,
     ) => {
-      requireFieldPermission(ctx.auth, "Mutation.updateOrderStatus", {
-        storeId: args.storeId,
-      });
+      await requireStoreField(ctx, "Mutation.updateOrderStatus", args.storeId);
       const order = await ctx.loaders.orderById.load(args.id);
       if (!order || order.storeId !== args.storeId) {
         throw forbidden("Order does not belong to this store");
       }
-      return ctx.clients.orders.updateOrderStatus(args.id, args.status);
+      return ctx.clients.orders.updateOrderStatus(args.id, args.status, args.storeId);
     },
     cancelOrder: async (_: unknown, args: { id: string }, ctx: Ctx) => {
       requireFieldPermission(ctx.auth, "Mutation.cancelOrder");
       const order = await ctx.loaders.orderById.load(args.id);
       if (!order) throw forbidden("Order not found");
       const own = order.customerId === ctx.auth.userId;
-      const storeMember = hasStorePermission(ctx.auth, order.storeId, "order:update_status");
+      const storeMember = !own && !isPlatformStaff(ctx)
+        ? await hasStoreAccess(ctx, order.storeId, "order:update_status")
+        : false;
       if (!own && !storeMember && !isPlatformStaff(ctx)) {
         throw forbidden("Cannot cancel this order");
       }
-      return ctx.clients.orders.cancelOrder(args.id);
+      return ctx.clients.orders.cancelOrder(
+        args.id,
+        storeMember ? order.storeId : undefined,
+      );
     },
     // --- Phase 2: payment. Amounts are always the server-side order
     // total / COD-to-collect; the client sends IDs and method codes only.
@@ -379,7 +484,7 @@ export const resolvers = {
         throw forbidden("Cannot confirm collection for another delivery");
       }
       return ctx.clients.payments.confirmCodCollection(
-        args.shipmentId, ctx.auth.userId!,
+        args.shipmentId, ctx.auth.userId!, shipment.orderId,
       );
     },
     // --- Phase 2: shipments ---
@@ -391,9 +496,9 @@ export const resolvers = {
       const shipment = await ctx.loaders.shipmentById.load(args.id);
       if (!shipment) throw forbidden("Shipment not found");
       const assigned = shipment.deliveryPersonId === ctx.auth.userId;
-      const storeMember = hasStorePermission(
-        ctx.auth, shipment.storeId, "delivery:update_status",
-      );
+      const storeMember = assigned
+        ? false
+        : await hasStoreAccess(ctx, shipment.storeId, "delivery:update_status");
       if (!assigned && !storeMember) {
         // Falls back to the field-permission map (platform delivery/admin);
         // throws FORBIDDEN for customers and anonymous callers.
@@ -424,10 +529,9 @@ export const resolvers = {
       requireFieldPermission(ctx.auth, "Store.commissionRateBps");
       return store.commissionRateBps;
     },
-    members: (_store: StoreDTO, __: unknown, ctx: Ctx) => {
-      requireFieldPermission(ctx.auth, "Store.members", { storeId: _store.id });
-      // TODO(phase-1): list members via store-service gRPC.
-      return [];
+    members: async (store: StoreDTO, __: unknown, ctx: Ctx) => {
+      await requireStoreField(ctx, "Store.members", store.id);
+      return ctx.clients.stores.listMembers(store.id);
     },
     products: (
       store: StoreDTO,
@@ -450,11 +554,16 @@ export const resolvers = {
       return categories.find((c) => c.id === product.categoryId) ?? null;
     },
     brand: async (product: ProductDTO, _: unknown, ctx: Ctx) => {
+      // product.proto carries brand as free text; surface it as a Brand.
+      if (product.brandName) {
+        const slug = product.brandName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+        return { id: slug, slug, name: product.brandName };
+      }
       if (!product.brandId) return null;
       const brands = await ctx.clients.products.listBrands();
       return brands.find((b) => b.id === product.brandId) ?? null;
     },
-    variants: () => [], // TODO(phase-1): variants via product-service gRPC.
+    variants: (product: ProductDTO) => product.variants ?? [],
   },
 
   CartItem: {
@@ -480,8 +589,8 @@ export const resolvers = {
     // Phone privacy (shipping:read): the assigned delivery person sees the
     // full number ONLY while out_for_delivery; masked before/after. The
     // customer and the shipment's store members see it in full.
-    customerPhone: (shipment: ShipmentDTO, _: unknown, ctx: Ctx) => {
-      assertCanViewShipment(ctx, shipment);
+    customerPhone: async (shipment: ShipmentDTO, _: unknown, ctx: Ctx) => {
+      await assertCanViewShipment(ctx, shipment);
       const assignedDelivery =
         shipment.deliveryPersonId === ctx.auth.userId &&
         shipment.customerId !== ctx.auth.userId;

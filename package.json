@@ -10,12 +10,14 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/auth/permissions.test.ts"
+    "test": "tsx --test src/auth/permissions.test.ts src/clients/grpc-clients.test.ts"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1",
     "dataloader": "^2.2.2",
     "graphql": "^16.9.0",
     "graphql-yoga": "^5.10.0",

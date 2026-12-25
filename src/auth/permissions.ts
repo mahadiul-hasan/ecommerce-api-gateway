@@ -117,6 +117,7 @@ export const FIELD_PERMISSIONS: Record<
   // Query.order / Mutation.cancelOrder also allow the order's store members;
   // the resolver checks that path after loading the order. ---
   "Mutation.checkout": { permission: "order:create", scope: "self" },
+  "Mutation.checkoutMultiStore": { permission: "order:create", scope: "self" },
   "Query.myOrders": { permission: "order:read", scope: "self" },
   "Query.order": { permission: "order:read", scope: "self" },
   "Query.storeOrders": { permission: "order:read", scope: "store" },
@@ -152,6 +153,7 @@ export const PUBLIC_FIELDS: ReadonlySet<string> = new Set([
   "Mutation.register",
   "Mutation.login",
   "Mutation.refreshToken",
+  "Mutation.logout",
 ]);
 
 export function forbidden(message = "Forbidden"): GraphQLError {
@@ -172,6 +174,9 @@ export function hasStorePermission(
 ): boolean {
   const member = auth.storeMemberships.find((m) => m.storeId === storeId);
   if (!member) return false;
+  // Permissions reported by store-service CheckStoreAccess win over the
+  // role bundle (the service is the source of truth for membership).
+  if (member.permissions) return member.permissions.includes(permission);
   return STORE_ROLE_PERMISSIONS[member.role].includes(permission);
 }
 

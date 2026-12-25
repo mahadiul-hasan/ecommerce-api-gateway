@@ -1,0 +1,219 @@
+// Shipping service contract — platform.v1 (Phase 2)
+// Contract-first: services generate code from this file in their own repo.
+// Breaking changes require a new package version (platform.v2).
+syntax = "proto3";
+
+package platform.v1;
+
+import "common.proto";
+
+option go_package = "example.com/platform/contracts/gen/go/platformv1;platformv1";
+
+// Delivery zones, delivery-charge quotes, and shipments.
+//
+// Zones are per-store, with a platform default (store_id empty) used when a
+// store has no zone matching the destination. The delivery charge is
+// quoted and computed server-side; a client never supplies a charge.
+// A shipment is created from a confirmed order, assigned to a delivery
+// person, and tracked through its status machine. The customer's phone
+// number is exposed to the assigned delivery person only while the
+// delivery is active.
+service ShippingService {
+  rpc ListDeliveryZones(ListDeliveryZonesRequest)
+      returns (ListDeliveryZonesResponse);
+  // Requires shipping:manage_zones; platform-default zones (store_id
+  // empty) additionally require a platform admin.
+  rpc CreateDeliveryZone(CreateDeliveryZoneRequest) returns (DeliveryZone);
+  rpc UpdateDeliveryZone(UpdateDeliveryZoneRequest) returns (DeliveryZone);
+  rpc DeleteDeliveryZone(DeleteDeliveryZoneRequest) returns (Empty);
+  // Quote the delivery charge for a store + destination. Internal
+  // service-to-service call (order service at checkout): subtotal is the
+  // server-computed order subtotal, never a client-supplied value; it is
+  // used only for the free-delivery threshold.
+  rpc QuoteDeliveryCharge(QuoteDeliveryChargeRequest)
+      returns (QuoteDeliveryChargeResponse);
+  rpc CreateShipment(CreateShipmentRequest) returns (Shipment);
+  rpc GetShipment(GetShipmentRequest) returns (Shipment);
+  rpc ListStoreShipments(ListStoreShipmentsRequest)
+      returns (ListShipmentsResponse);
+  // Requires shipping:assign (store-scoped).
+  rpc AssignDeliveryPerson(AssignDeliveryPersonRequest) returns (Shipment);
+  // Delivery person (own shipments) or store staff; invalid transitions
+  // are rejected server-side. Requires delivery:update_status or
+  // shipping:assign/update for the store.
+  rpc UpdateShipmentStatus(UpdateShipmentStatusRequest) returns (Shipment);
+  // The delivery person's own assigned deliveries (delivery:read_own).
+  rpc ListMyDeliveries(ListMyDeliveriesRequest) returns (ListShipmentsResponse);
+}
+
+enum ShipmentStatus {
+  SHIPMENT_STATUS_UNSPECIFIED = 0;
+  SHIPMENT_STATUS_PENDING = 1;         // created, not yet assigned
+  SHIPMENT_STATUS_ASSIGNED = 2;
+  SHIPMENT_STATUS_PICKED_UP = 3;
+  SHIPMENT_STATUS_IN_TRANSIT = 4;
+  SHIPMENT_STATUS_OUT_FOR_DELIVERY = 5;
+  SHIPMENT_STATUS_DELIVERED = 6;
+  SHIPMENT_STATUS_FAILED_ATTEMPT = 7;
+  SHIPMENT_STATUS_RETURNED = 8; // returned to the store
+  SHIPMENT_STATUS_CANCELLED = 9;
+}
+
+message DeliveryZone {
+  string zone_id = 1;
+  string store_id = 2; // empty = platform default zone
+  string name = 3;     // e.g. "Inside Dhaka", "Outside Dhaka"
+  // Destination match: a zone matches when the destination division (and,
+  // when listed, district/area) is in these lists. Empty list = matches all.
+  repeated string divisions = 4;
+  repeated string districts = 5;
+  repeated string areas = 6;
+  Money base_charge = 7;
+  // Orders at or above this server-computed subtotal ship free.
+  // Zero amount = no free-delivery threshold.
+  Money free_delivery_threshold = 8;
+  int32 estimated_days_min = 9;
+  int32 estimated_days_max = 10;
+  bool is_active = 11;
+  int32 sort_order = 12; // lower matches first when several zones match
+  int64 created_at = 13;
+  int64 updated_at = 14;
+}
+
+message ShipmentStatusHistoryEntry {
+  ShipmentStatus status = 1;
+  string note = 2;
+  string actor_user_id = 3;
+  int64 created_at = 4; // unix seconds
+}
+
+message Shipment {
+  string shipment_id = 1;
+  string order_id = 2;
+  string store_id = 3;
+  string customer_user_id = 4;
+  string delivery_person_user_id = 5; // empty until assigned
+  ShipmentStatus status = 6;
+  string zone_id = 7;
+  Money delivery_charge = 8; // quoted server-side at order time
+  string tracking_code = 9;
+  // Delivery address snapshot from the order.
+  string recipient_name = 10;
+  // Customer phone: present only for the assigned delivery person while
+  // the delivery is active (assigned .. out_for_delivery), and for the
+  // store/admin; blanked in every other view.
+  string customer_phone = 11;
+  string division = 12;
+  string district = 13;
+  string area = 14;
+  string street_address = 15;
+  string postal_code = 16;
+  repeated ShipmentStatusHistoryEntry status_history = 17;
+  int64 assigned_at = 18;  // unix seconds, 0 = not assigned
+  int64 delivered_at = 19; // unix seconds, 0 = not delivered
+  int64 created_at = 20;
+  int64 updated_at = 21;
+}
+
+message ListDeliveryZonesRequest {
+  string store_id = 1; // store zones plus platform defaults; empty = defaults only
+  bool only_active = 2;
+}
+
+message ListDeliveryZonesResponse { repeated DeliveryZone zones = 1; }
+
+message CreateDeliveryZoneRequest {
+  string actor_user_id = 1;
+  string store_id = 2; // empty = platform default (admin only)
+  string name = 3;
+  repeated string divisions = 4;
+  repeated string districts = 5;
+  repeated string areas = 6;
+  Money base_charge = 7;
+  Money free_delivery_threshold = 8;
+  int32 estimated_days_min = 9;
+  int32 estimated_days_max = 10;
+  int32 sort_order = 11;
+}
+
+message UpdateDeliveryZoneRequest {
+  string actor_user_id = 1;
+  string zone_id = 2;
+  string name = 3;
+  repeated string divisions = 4;
+  repeated string districts = 5;
+  repeated string areas = 6;
+  Money base_charge = 7;
+  Money free_delivery_threshold = 8;
+  int32 estimated_days_min = 9;
+  int32 estimated_days_max = 10;
+  bool is_active = 11;
+  int32 sort_order = 12;
+}
+
+message DeleteDeliveryZoneRequest {
+  string actor_user_id = 1;
+  string zone_id = 2;
+}
+
+message QuoteDeliveryChargeRequest {
+  string store_id = 1;
+  string division = 2;
+  string district = 3;
+  string area = 4;
+  // Server-computed order subtotal (internal call only, see service
+  // comment). Used solely for the free-delivery threshold.
+  Money subtotal = 5;
+  int32 item_count = 6;
+}
+
+message QuoteDeliveryChargeResponse {
+  Money delivery_charge = 1;
+  string zone_id = 2; // zone that matched (store zone or platform default)
+  string zone_name = 3;
+  bool is_free_delivery = 4;
+  int32 estimated_days_min = 5;
+  int32 estimated_days_max = 6;
+}
+
+message CreateShipmentRequest {
+  string actor_user_id = 1; // store staff/admin, or system (empty)
+  string order_id = 2;      // address/charge snapshot is read from the order
+  string store_id = 3;
+}
+
+message GetShipmentRequest {
+  string actor_user_id = 1;
+  string shipment_id = 2;
+}
+
+message ListStoreShipmentsRequest {
+  PaginationRequest pagination = 1;
+  string actor_user_id = 2; // must hold shipping:read for store_id
+  string store_id = 3;
+  ShipmentStatus status = 4; // UNSPECIFIED = all statuses
+}
+
+message AssignDeliveryPersonRequest {
+  string actor_user_id = 1; // must hold shipping:assign for the store
+  string shipment_id = 2;
+  string delivery_person_user_id = 3;
+}
+
+message UpdateShipmentStatusRequest {
+  string actor_user_id = 1;
+  string shipment_id = 2;
+  ShipmentStatus new_status = 3;
+  string note = 4; // e.g. failed-attempt reason
+}
+
+message ListMyDeliveriesRequest {
+  PaginationRequest pagination = 1;
+  string delivery_person_user_id = 2;
+  ShipmentStatus status = 3; // UNSPECIFIED = all statuses
+}
+
+message ListShipmentsResponse {
+  repeated Shipment shipments = 1;
+  PaginationResponse pagination = 2;
+}
